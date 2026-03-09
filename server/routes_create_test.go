@@ -27,6 +27,7 @@ import (
 	"github.com/ollama/ollama/fs/ggml"
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/types/model"
+	xcreateclient "github.com/ollama/ollama/x/create/client"
 )
 
 var stream bool = false
@@ -1071,40 +1072,44 @@ func createSafetensorsTestModel(t *testing.T, modelName string, config model.Con
 	}
 }
 
-func TestCreateFromSafetensorsModel_PreservesConfig(t *testing.T) {
+func TestCreateSafetensorsModel(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	p := t.TempDir()
 	t.Setenv("OLLAMA_MODELS", p)
 	var s Server
 
-	// Create a source safetensors model with specific config fields
-	createSafetensorsTestModel(t, "source-model", model.ConfigV2{
-		ModelFormat:  "safetensors",
-		Capabilities: []string{"completion"},
-		Requires:     "0.14.0",
-		Renderer:     "gemma3",
-		Parser:       "gemma3",
-	}, nil)
+	// Create fake tensor blobs
+	tensorData := []byte("fake-tensor-data-for-testing")
+	configData := []byte(`{"architectures": ["LlamaForCausalLM"], "model_type": "llama"}`)
 
-	// Create a derived model FROM the source
+	tensorDigest := createTestBlob(t, tensorData)
+	configDigest := createTestBlob(t, configData)
+
 	w := createRequest(t, s.CreateHandler, api.CreateRequest{
-		Model:  "derived-model",
-		From:   "source-model",
-		System: "You are a pirate.",
-		Stream: &stream,
+		Model:       "test-safetensors",
+		ModelFormat: "safetensors",
+		Files: map[string]string{
+			"model.embed_tokens.weight": tensorDigest,
+			"config.json":               configDigest,
+		},
+		Capabilities: []string{"completion"},
+		Template:     "{{ .Prompt }}",
+		Requires:     "0.14.0",
+		Stream:       &stream,
 	})
 
 	if w.Code != http.StatusOK {
-		t.Fatalf("expected status 200, got %d: %s", w.Code, w.Body.String())
+		t.Fatalf("expected status code 200, actual %d: %s", w.Code, w.Body.String())
 	}
 
-	// Read the derived model's config
-	derivedName := model.ParseName("derived-model")
-	mf, err := manifest.ParseNamedManifest(derivedName)
+	// Verify the manifest was created
+	name := model.ParseName("test-safetensors")
+	mf, err := manifest.ParseNamedManifest(name)
 	if err != nil {
-		t.Fatalf("failed to parse derived manifest: %v", err)
+		t.Fatalf("failed to parse manifest: %v", err)
 	}
 
+	// Verify config layer exists and has correct format
 	configBlobPath, err := manifest.BlobsPath(mf.Config.Digest)
 	if err != nil {
 		t.Fatalf("failed to get config blob path: %v", err)
@@ -1120,176 +1125,116 @@ func TestCreateFromSafetensorsModel_PreservesConfig(t *testing.T) {
 		t.Fatalf("failed to unmarshal config: %v", err)
 	}
 
-	// Verify safetensors-specific config fields are preserved
 	if cfg.ModelFormat != "safetensors" {
-		t.Errorf("ModelFormat = %q, want %q", cfg.ModelFormat, "safetensors")
+		t.Errorf("expected model_format 'safetensors', got %q", cfg.ModelFormat)
 	}
 
 	if !slices.Contains(cfg.Capabilities, "completion") {
-		t.Errorf("Capabilities = %v, want to contain %q", cfg.Capabilities, "completion")
+		t.Errorf("expected capabilities to contain 'completion', got %v", cfg.Capabilities)
 	}
 
 	if cfg.Requires != "0.14.0" {
-		t.Errorf("Requires = %q, want %q", cfg.Requires, "0.14.0")
+		t.Errorf("expected requires '0.14.0', got %q", cfg.Requires)
 	}
 
-	if cfg.Renderer != "gemma3" {
-		t.Errorf("Renderer = %q, want %q", cfg.Renderer, "gemma3")
-	}
-
-	if cfg.Parser != "gemma3" {
-		t.Errorf("Parser = %q, want %q", cfg.Parser, "gemma3")
-	}
-
-	// Verify system prompt was added
-	var hasSystem bool
+	// Verify layers include tensor, config, and template
+	var hasTensor, hasConfig, hasTemplate bool
 	for _, l := range mf.Layers {
-		if l.MediaType == "application/vnd.ollama.image.system" {
-			hasSystem = true
-			break
+		switch {
+		case l.Name == "model.embed_tokens.weight" && l.MediaType == manifest.MediaTypeImageTensor:
+			hasTensor = true
+		case l.Name == "config.json" && l.MediaType == "application/vnd.ollama.image.json":
+			hasConfig = true
+		case l.MediaType == "application/vnd.ollama.image.template":
+			hasTemplate = true
 		}
-	}
-	if !hasSystem {
-		t.Error("expected system prompt layer in derived model")
 	}
 
-	// Verify tensor layers were copied with names preserved
-	var tensorNames []string
-	for _, l := range mf.Layers {
-		if l.MediaType == manifest.MediaTypeImageTensor {
-			tensorNames = append(tensorNames, l.Name)
-		}
+	if !hasTensor {
+		t.Error("expected tensor layer in manifest")
 	}
-	if len(tensorNames) == 0 {
-		t.Error("expected tensor layers in derived model")
+	if !hasConfig {
+		t.Error("expected config.json layer in manifest")
 	}
-	for _, name := range tensorNames {
-		if name == "" {
-			t.Error("tensor layer has empty name — names must be preserved from source")
-		}
+	if !hasTemplate {
+		t.Error("expected template layer in manifest")
 	}
 }
 
-func TestCreateFromSafetensorsModel_OverrideSystem(t *testing.T) {
+func TestCreateSafetensorsModelMissingBlob(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	p := t.TempDir()
-	t.Setenv("OLLAMA_MODELS", p)
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
 	var s Server
 
-	// Create source with a system prompt
-	createSafetensorsTestModel(t, "source-with-system", model.ConfigV2{
-		ModelFormat:  "safetensors",
-		Capabilities: []string{"completion"},
-	}, nil)
-
-	// First create with system prompt
 	w := createRequest(t, s.CreateHandler, api.CreateRequest{
-		Model:  "source-with-system",
-		From:   "source-with-system",
-		System: "Original system prompt",
-		Stream: &stream,
+		Model:       "test-missing-blob",
+		ModelFormat: "safetensors",
+		Files: map[string]string{
+			"model.weight": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+		},
+		Capabilities: []string{"completion"},
+		Stream:       &stream,
 	})
-	if w.Code != http.StatusOK {
-		t.Fatalf("expected status 200, got %d: %s", w.Code, w.Body.String())
+
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("expected status 500, actual %d: %s", w.Code, w.Body.String())
 	}
 
-	// Now create a derived model with a different system prompt
-	w = createRequest(t, s.CreateHandler, api.CreateRequest{
-		Model:  "derived-new-system",
-		From:   "source-with-system",
-		System: "New system prompt",
-		Stream: &stream,
-	})
-	if w.Code != http.StatusOK {
-		t.Fatalf("expected status 200, got %d: %s", w.Code, w.Body.String())
-	}
-
-	// Verify ModelFormat is preserved even after override
-	derivedName := model.ParseName("derived-new-system")
-	mf, err := manifest.ParseNamedManifest(derivedName)
-	if err != nil {
-		t.Fatalf("failed to parse derived manifest: %v", err)
-	}
-
-	configBlobPath, _ := manifest.BlobsPath(mf.Config.Digest)
-	configBlob, _ := os.ReadFile(configBlobPath)
-
-	var cfg model.ConfigV2
-	json.Unmarshal(configBlob, &cfg)
-
-	if cfg.ModelFormat != "safetensors" {
-		t.Errorf("ModelFormat = %q, want %q", cfg.ModelFormat, "safetensors")
+	if !strings.Contains(w.Body.String(), "blob not found") {
+		t.Errorf("expected 'blob not found' error, got: %s", w.Body.String())
 	}
 }
 
-func TestCreateFromSafetensorsModel_PreservesLayerNames(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	p := t.TempDir()
-	t.Setenv("OLLAMA_MODELS", p)
-	var s Server
-
-	// Create JSON config blobs to include as layers
-	configJSON := []byte(`{"architectures": ["LlamaForCausalLM"], "model_type": "llama"}`)
-	configDigest := createTestBlob(t, configJSON)
-	tokenizerJSON := []byte(`{"version": "1.0"}`)
-	tokenizerDigest := createTestBlob(t, tokenizerJSON)
-
-	extraLayers := []manifest.Layer{
-		{
-			MediaType: "application/vnd.ollama.image.json",
-			Digest:    configDigest,
-			Size:      int64(len(configJSON)),
-			Name:      "config.json",
-		},
-		{
-			MediaType: "application/vnd.ollama.image.json",
-			Digest:    tokenizerDigest,
-			Size:      int64(len(tokenizerJSON)),
-			Name:      "tokenizer.json",
-		},
+func TestCreateSafetensorsModelQuantizeNoMLX(t *testing.T) {
+	if xcreateclient.QuantizeSupported() {
+		t.Skip("MLX is available — this test checks the no-MLX error path")
 	}
 
-	createSafetensorsTestModel(t, "source-named-layers", model.ConfigV2{
-		ModelFormat:  "safetensors",
-		Capabilities: []string{"completion"},
-	}, extraLayers)
+	gin.SetMode(gin.TestMode)
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	var s Server
 
-	// Create derived model
+	tensorData := []byte("fake-tensor-data")
+	configData := []byte(`{"architectures": ["LlamaForCausalLM"]}`)
+	tensorDigest := createTestBlob(t, tensorData)
+	configDigest := createTestBlob(t, configData)
+
 	w := createRequest(t, s.CreateHandler, api.CreateRequest{
-		Model:  "derived-named-layers",
-		From:   "source-named-layers",
+		Model:       "test-quant-no-mlx",
+		ModelFormat: "safetensors",
+		Quantize:    "int4",
+		Files: map[string]string{
+			"model.embed_tokens.weight": tensorDigest,
+			"config.json":               configDigest,
+		},
 		Stream: &stream,
 	})
 
-	if w.Code != http.StatusOK {
-		t.Fatalf("expected status 200, got %d: %s", w.Code, w.Body.String())
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("expected status 500, actual %d: %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "MLX is not available") {
+		t.Errorf("expected MLX availability error, got: %s", w.Body.String())
+	}
+}
+
+func TestCreateSafetensorsModelNoFiles(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	var s Server
+
+	w := createRequest(t, s.CreateHandler, api.CreateRequest{
+		Model:       "test-no-files",
+		ModelFormat: "safetensors",
+		Files:       map[string]string{},
+		Stream:      &stream,
+	})
+
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("expected status 500, actual %d: %s", w.Code, w.Body.String())
 	}
 
-	derivedName := model.ParseName("derived-named-layers")
-	mf, err := manifest.ParseNamedManifest(derivedName)
-	if err != nil {
-		t.Fatalf("failed to parse derived manifest: %v", err)
-	}
-
-	// Check tensor layer names are preserved
-	for _, l := range mf.Layers {
-		if l.MediaType == manifest.MediaTypeImageTensor && l.Name == "" {
-			t.Error("tensor layer has empty name — names must be preserved from source")
-		}
-	}
-
-	// Check JSON layer names are preserved
-	jsonNames := make(map[string]bool)
-	for _, l := range mf.Layers {
-		if l.MediaType == "application/vnd.ollama.image.json" && l.Name != "" {
-			jsonNames[l.Name] = true
-		}
-	}
-
-	if !jsonNames["config.json"] {
-		t.Error("config.json layer name not preserved in derived model")
-	}
-	if !jsonNames["tokenizer.json"] {
-		t.Error("tokenizer.json layer name not preserved in derived model")
+	if !strings.Contains(w.Body.String(), "no files provided") {
+		t.Errorf("expected 'no files provided' error, got: %s", w.Body.String())
 	}
 }
