@@ -124,7 +124,7 @@ func main() {
 	var (
 		model    base.Model
 		modelTag string
-		cleanup  = func() {}
+		cleanup  func()
 	)
 	if *modelName != "" {
 		modelTag = *modelName
@@ -153,7 +153,9 @@ func main() {
 		}
 		model = m
 	}
-	defer cleanup()
+	if cleanup != nil {
+		defer cleanup()
+	}
 	fmt.Fprintf(os.Stderr, "Loaded in %.1fs\n", time.Since(startLoad).Seconds())
 
 	// Fetch / load the corpus.

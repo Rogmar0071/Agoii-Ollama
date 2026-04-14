@@ -244,7 +244,7 @@ func runHarness(m base.Model, docs []Document, opts PPLOptions, log Logger) (PPL
 		maxDocs = opts.MaxDocs
 	}
 
-	for i := 0; i < maxDocs; i++ {
+	for i := range maxDocs {
 		doc := docs[i]
 		if len(doc.TokenIDs) == 0 {
 			continue
@@ -493,7 +493,7 @@ func runLlamaCpp(m base.Model, docs []Document, opts PPLOptions, log Logger) (PP
 		bosID = -1
 	}
 
-	for i := 0; i < maxChunks; i++ {
+	for i := range maxChunks {
 		chunk := stream[i*chunkSize : (i+1)*chunkSize]
 
 		// Build forward-pass input with BOS at position 0 if requested.
