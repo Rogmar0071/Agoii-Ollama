@@ -9,30 +9,39 @@ import (
 type Transform func(*Sampler, *mlx.Array) *mlx.Array
 
 type Sampler struct {
-	Temperature     float32
-	TopP            float32
-	MinP            float32
-	TopK            int
-	RepeatLastN     int
-	PresencePenalty float32
+	Temperature      float32
+	TopP             float32
+	MinP             float32
+	TopK             int
+	RepeatLastN      int
+	RepeatPenalty    float32
+	PresencePenalty  float32
+	FrequencyPenalty float32
 
-	history    *mlx.Array
-	historyLen int
-	transforms []Transform
+	history       *mlx.Array
+	historyTokens []int32
+	historyLen    int
+	transforms    []Transform
 }
 
-func New(temp, top_p, min_p float32, top_k, repeatLastN int, presencePenalty float32) *Sampler {
+func New(temp, top_p, min_p float32, top_k, repeatLastN int, repeatPenalty, presencePenalty, frequencyPenalty float32) *Sampler {
+	if repeatPenalty <= 0 {
+		repeatPenalty = 1
+	}
+
 	s := &Sampler{
-		Temperature:     temp,
-		TopP:            top_p,
-		MinP:            min_p,
-		TopK:            top_k,
-		RepeatLastN:     repeatLastN,
-		PresencePenalty: presencePenalty,
+		Temperature:      temp,
+		TopP:             top_p,
+		MinP:             min_p,
+		TopK:             top_k,
+		RepeatLastN:      repeatLastN,
+		RepeatPenalty:    repeatPenalty,
+		PresencePenalty:  presencePenalty,
+		FrequencyPenalty: frequencyPenalty,
 	}
 
 	var transforms []Transform
-	if presencePenalty != 0 {
+	if s.usesHistory() {
 		transforms = append(transforms, penalty)
 	}
 
@@ -59,10 +68,10 @@ func New(temp, top_p, min_p float32, top_k, repeatLastN int, presencePenalty flo
 }
 
 func (s *Sampler) usesHistory() bool {
-	return s.PresencePenalty != 0
+	return s.RepeatPenalty != 1 || s.PresencePenalty != 0 || s.FrequencyPenalty != 0
 }
 
-func (s *Sampler) setHistory(history *mlx.Array, historyLen int) {
+func (s *Sampler) setHistory(history *mlx.Array, tokens []int32, historyLen int) {
 	if history != nil {
 		mlx.Pin(history)
 	}
@@ -70,6 +79,7 @@ func (s *Sampler) setHistory(history *mlx.Array, historyLen int) {
 		mlx.Unpin(s.history)
 	}
 	s.history = history
+	s.historyTokens = append(s.historyTokens[:0], tokens...)
 	s.historyLen = historyLen
 }
 
@@ -81,12 +91,12 @@ func (s *Sampler) ResetHistory(history []int32) {
 		history = history[len(history)-s.RepeatLastN:]
 	}
 	if len(history) == 0 {
-		s.setHistory(nil, 0)
+		s.setHistory(nil, nil, 0)
 		return
 	}
 
 	tokens := append([]int32(nil), history...)
-	s.setHistory(mlx.NewArrayInt32(tokens, []int32{int32(len(tokens))}), len(tokens))
+	s.setHistory(mlx.NewArrayInt32(tokens, []int32{int32(len(tokens))}), tokens, len(tokens))
 }
 
 func (s *Sampler) AppendToken(token *mlx.Array) {
@@ -96,23 +106,32 @@ func (s *Sampler) AppendToken(token *mlx.Array) {
 
 	next := token.AsType(mlx.DTypeInt32)
 	nextLen := next.Size()
+	var nextTokens []int32
 
 	if s.history != nil && s.historyLen > 0 {
 		next = s.history.Concatenate(0, next)
 		nextLen += s.historyLen
 	}
 
+	if s.FrequencyPenalty != 0 {
+		nextToken := int32(token.Int())
+		nextTokens = append(append([]int32(nil), s.historyTokens...), nextToken)
+	}
+
 	if s.RepeatLastN > 0 && nextLen > s.RepeatLastN {
 		trim := nextLen - s.RepeatLastN
 		next = next.Slice(mlx.Slice(trim, nextLen))
+		if s.FrequencyPenalty != 0 {
+			nextTokens = nextTokens[trim:]
+		}
 		nextLen = s.RepeatLastN
 	}
 
-	s.setHistory(next, nextLen)
+	s.setHistory(next, nextTokens, nextLen)
 }
 
 func (s *Sampler) Free() {
-	s.setHistory(nil, 0)
+	s.setHistory(nil, nil, 0)
 }
 
 func (s *Sampler) Sample(logits *mlx.Array) *mlx.Array {
@@ -173,17 +192,75 @@ func topK(s *Sampler, logprobs *mlx.Array) *mlx.Array {
 	return logprobs.PutAlongAxis(mask, mlx.FromValue(float32(math.Inf(-1))), -1)
 }
 
-func penalty(s *Sampler, logprobs *mlx.Array) *mlx.Array {
-	if s.history == nil || s.historyLen == 0 || s.PresencePenalty == 0 {
-		return logprobs
+func penalty(s *Sampler, logits *mlx.Array) *mlx.Array {
+	if s.historyLen == 0 {
+		return logits
 	}
 
-	tokenIndices := s.history
-	if logprobs.NumDims() > 1 {
+	if s.FrequencyPenalty == 0 {
+		tokenIndices := s.history
+		if tokenIndices == nil {
+			return logits
+		}
+
+		if logits.NumDims() > 1 {
+			tokenIndices = tokenIndices.ExpandDims(0)
+		}
+		selected := logits.TakeAlongAxis(tokenIndices, -1)
+		adjusted := applyPenalty(s, selected, nil)
+		return logits.PutAlongAxis(tokenIndices, adjusted, -1)
+	}
+
+	tokenIndices, counts := s.penaltyData()
+	if tokenIndices == nil {
+		return logits
+	}
+	if logits.NumDims() > 1 {
 		tokenIndices = tokenIndices.ExpandDims(0)
+		counts = counts.ExpandDims(0)
 	}
 
-	selected := logprobs.TakeAlongAxis(tokenIndices, -1)
-	adjusted := mlx.AddScalar(selected, -s.PresencePenalty)
-	return logprobs.PutAlongAxis(tokenIndices, adjusted, -1)
+	selected := logits.TakeAlongAxis(tokenIndices, -1)
+	adjusted := applyPenalty(s, selected, counts)
+	return logits.PutAlongAxis(tokenIndices, adjusted, -1)
+}
+
+func (s *Sampler) penaltyData() (*mlx.Array, *mlx.Array) {
+	if len(s.historyTokens) == 0 {
+		return nil, nil
+	}
+
+	countMap := make(map[int32]float32, len(s.historyTokens))
+	for _, token := range s.historyTokens {
+		countMap[token]++
+	}
+
+	tokens := make([]int32, 0, len(countMap))
+	counts := make([]float32, 0, len(countMap))
+	for token, count := range countMap {
+		tokens = append(tokens, token)
+		counts = append(counts, count)
+	}
+
+	return mlx.NewArrayInt32(tokens, []int32{int32(len(tokens))}), mlx.FromValues(counts, len(counts))
+}
+
+func applyPenalty(s *Sampler, selected, counts *mlx.Array) *mlx.Array {
+	adjusted := selected
+
+	if s.RepeatPenalty != 1 {
+		adjusted = mlx.Where(
+			selected.Less(mlx.FromValue(float32(0))),
+			mlx.MulScalar(selected, s.RepeatPenalty),
+			mlx.DivScalar(selected, s.RepeatPenalty),
+		)
+	}
+	if s.PresencePenalty != 0 {
+		adjusted = mlx.AddScalar(adjusted, -s.PresencePenalty)
+	}
+	if s.FrequencyPenalty != 0 && counts != nil {
+		adjusted = adjusted.Subtract(mlx.MulScalar(counts, s.FrequencyPenalty))
+	}
+
+	return adjusted
 }
